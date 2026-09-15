@@ -20,7 +20,8 @@ from .serializers import (
 
 def get_tokens_for_user(user):
     refresh = RefreshToken.for_user(user)
-    refresh['role'] = user.role
+    # Do NOT embed role in token — role is read from DB via /auth/profile/
+    # This ensures role changes take effect immediately without token re-issue
     return {'access': str(refresh.access_token), 'refresh': str(refresh)}
 
 
