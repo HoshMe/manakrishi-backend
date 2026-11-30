@@ -5,11 +5,11 @@ services:
     volumes:
       - postgres_prod:/var/lib/postgresql/data
     environment:
-      POSTGRES_DB: manakrishi
-      POSTGRES_USER: manakrishi
-      POSTGRES_PASSWORD: Manakrishi@2024#Prod
+      POSTGRES_DB: ${POSTGRES_DB:-manakrishi}
+      POSTGRES_USER: ${POSTGRES_USER:-manakrishi}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set in environment}
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U manakrishi"]
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-manakrishi}"]
       interval: 10s
       timeout: 5s
       retries: 5

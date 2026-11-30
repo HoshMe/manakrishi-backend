@@ -29,12 +29,27 @@ class Booking(models.Model):
     operator = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, blank=True, related_name='assigned_bookings')
     dealer = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, blank=True, related_name='dealer_bookings')
     booked_by = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, blank=True, related_name='proxy_bookings', help_text='Set when operator/manager books on behalf of farmer')
+    # Phase 11 — machine reference
+    machine = models.ForeignKey(
+        'accounts.Machine', on_delete=models.SET_NULL,
+        null=True, blank=True, related_name='bookings',
+        help_text='Specific machine booked (optional — may be assigned later)'
+    )
 
     service = models.CharField(max_length=30, choices=SERVICE_CHOICES)
     crop = models.CharField(max_length=50)
     area_acres = models.DecimalField(max_digits=6, decimal_places=2)
     scheduled_date = models.DateField()
     scheduled_time = models.CharField(max_length=50)
+    # Phase 11 — rental period (required for overlap prevention)
+    rental_start = models.DateTimeField(
+        null=True, blank=True,
+        help_text='Rental start datetime — used for overlap prevention'
+    )
+    rental_end = models.DateTimeField(
+        null=True, blank=True,
+        help_text='Rental end datetime — used for overlap prevention'
+    )
     location_address = models.TextField()
     location_lat = models.DecimalField(max_digits=9, decimal_places=6, null=True)
     location_lng = models.DecimalField(max_digits=9, decimal_places=6, null=True)
@@ -46,6 +61,14 @@ class Booking(models.Model):
     status = models.CharField(max_length=20, choices=STATUS_CHOICES, default='pending')
     amount = models.DecimalField(max_digits=10, decimal_places=2, default=0)
     commission_amount = models.DecimalField(max_digits=10, decimal_places=2, default=0)
+    # Phase 11 — handover/return
+    handover_at = models.DateTimeField(null=True, blank=True, help_text='When machine was handed over to farmer')
+    handover_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL, on_delete=models.SET_NULL,
+        null=True, blank=True, related_name='handover_bookings'
+    )
+    returned_at = models.DateTimeField(null=True, blank=True, help_text='When machine was returned / service completed')
+    operator_notes = models.TextField(blank=True)
 
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)

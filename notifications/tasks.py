@@ -9,11 +9,11 @@ def _send_push(user, title, body, data=None):
     try:
         import firebase_admin
         from firebase_admin import messaging as fcm_messaging
-        
+
         # Initialize Firebase if not already
         if not firebase_admin._apps:
             firebase_admin.initialize_app()
-        
+
         message = fcm_messaging.Message(
             notification=fcm_messaging.Notification(title=title, body=body),
             data={k: str(v) for k, v in (data or {}).items()},
@@ -36,6 +36,17 @@ def _create_notification(user, notif_type, title, body, data=None):
     )
 
 
+def _haversine_km(lat1, lng1, lat2, lng2):
+    """Return great-circle distance in km between two coordinates."""
+    import math
+    R = 6371.0
+    phi1, phi2 = math.radians(float(lat1)), math.radians(float(lat2))
+    dphi = math.radians(float(lat2) - float(lat1))
+    dlam = math.radians(float(lng2) - float(lng1))
+    a = math.sin(dphi / 2) ** 2 + math.cos(phi1) * math.cos(phi2) * math.sin(dlam / 2) ** 2
+    return R * 2 * math.atan2(math.sqrt(a), math.sqrt(1 - a))
+
+
 @shared_task
 def send_booking_notification(booking_id, event_type):
     """Send push + store in-app notification for booking events to ALL relevant users"""
@@ -43,8 +54,6 @@ def send_booking_notification(booking_id, event_type):
 
     booking = Booking.objects.select_related('farmer', 'operator', 'dealer').get(id=booking_id)
 
-    # Define who gets notified for each event
-    # Each event can notify multiple users with different messages
     notifications = []
 
     if event_type == 'booking_confirmed':
@@ -77,7 +86,6 @@ def send_booking_notification(booking_id, event_type):
     elif event_type == 'new_order' and booking.operator:
         notifications.append((booking.operator, 'New Order!', f'New {booking.get_service_display()} order - {booking.area_acres} acres.'))
 
-    # Send to all recipients
     data = {'type': event_type, 'booking_id': booking.booking_id}
     for user, title, body in notifications:
         if not user:
@@ -85,7 +93,6 @@ def send_booking_notification(booking_id, event_type):
         _create_notification(user, event_type, title, body, data)
         _send_push(user, title, body, data)
 
-    # Send SMS + WhatsApp
     event_map = {
         'booking_confirmed': 'booking_created',
         'operator_assigned': 'operator_found',
@@ -123,37 +130,63 @@ def send_push_to_role(role, title, body, notif_type='general', data=None):
 @shared_task
 def assign_booking_to_nearby_operators(booking_id):
     """
-    Assign booking to operators based on district + service type.
-    No GPS required. Falls back: same district → any active operator.
+    Assign booking to operators based on location and service type.
+
+    When the booking has GPS coordinates:
+      - Only operators within 50 km are considered.
+      - Operators without GPS coordinates are excluded.
+      - No district-less fallback that ignores geography.
+
+    When the booking has no GPS coordinates:
+      - Returns {'status': 'no_location'} immediately.
+
+    Candidate ranking:
+      1. Same district + matching service + within 50 km
+      2. Same district + within 50 km (any service)
     """
     from bookings.models import Booking
     from accounts.models import User
 
     booking = Booking.objects.select_related('farmer').get(id=booking_id)
+
+    # Require GPS on the booking — no location means we cannot do proximity matching
+    if not booking.location_lat or not booking.location_lng:
+        return {'status': 'no_location', 'notified': 0, 'operators': []}
+
+    booking_lat = booking.location_lat
+    booking_lng = booking.location_lng
     service = booking.service
     farmer_district = (booking.farmer.district or '').strip().lower() if booking.farmer else ''
 
-    # All active on-duty operators
-    base_qs = User.objects.filter(role='operator', is_active=True, is_on_duty=True)
+    MAX_RADIUS_KM = 50
 
-    # Step 1: same district + matching service
+    # All active on-duty operators that have GPS coordinates
+    base_qs = User.objects.filter(
+        role='operator',
+        is_active=True,
+        is_on_duty=True,
+        location_lat__isnull=False,
+        location_lng__isnull=False,
+    )
+
+    def within_radius(op):
+        try:
+            return _haversine_km(booking_lat, booking_lng, op.location_lat, op.location_lng) <= MAX_RADIUS_KM
+        except Exception:
+            return False
+
+    # Step 1: same district + matching service + within radius
+    candidates = []
     if farmer_district:
-        candidates = [op for op in base_qs.filter(district__iexact=farmer_district)
-                      if service in (op.services or []) or not op.services]
-    else:
-        candidates = []
+        for op in base_qs.filter(district__iexact=farmer_district):
+            if within_radius(op) and (service in (op.services or []) or not op.services):
+                candidates.append(op)
 
-    # Step 2: same district, any service
+    # Step 2: same district + within radius (any service)
     if not candidates and farmer_district:
-        candidates = list(base_qs.filter(district__iexact=farmer_district))
-
-    # Step 3: matching service, any district
-    if not candidates:
-        candidates = [op for op in base_qs if service in (op.services or []) or not op.services]
-
-    # Step 4: any active on-duty operator
-    if not candidates:
-        candidates = list(base_qs)
+        for op in base_qs.filter(district__iexact=farmer_district):
+            if within_radius(op):
+                candidates.append(op)
 
     notified = []
     for op in candidates[:5]:

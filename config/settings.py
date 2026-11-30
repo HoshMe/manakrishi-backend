@@ -24,11 +24,18 @@ INSTALLED_APPS = [
     'django_filters',
     'django_celery_beat',
     'storages',
-    # Apps
+    # Apps — existing
     'accounts',
     'bookings',
     'payments',
     'notifications',
+    # Apps — Phase 02
+    'locations',
+    'marketplace',
+    'fpo',
+    'buyers',
+    # Phase 12 — Admin API
+    'admin_api',
 ]
 
 MIDDLEWARE = [
@@ -181,6 +188,12 @@ CELERY_TIMEZONE = TIME_ZONE
 
 RAZORPAY_KEY_ID = os.environ.get('RAZORPAY_KEY_ID', '<RAZORPAY_KEY_ID>')
 RAZORPAY_KEY_SECRET = os.environ.get('RAZORPAY_KEY_SECRET', '<RAZORPAY_KEY_SECRET>')
+RAZORPAY_WEBHOOK_SECRET = os.environ.get('RAZORPAY_WEBHOOK_SECRET', '')
+
+# Maximum allowed upload size: 5 MB
+FILE_UPLOAD_MAX_SIZE = 5 * 1024 * 1024  # bytes
+ALLOWED_IMAGE_CONTENT_TYPES = {'image/jpeg', 'image/png', 'image/webp'}
+ALLOWED_DOCUMENT_CONTENT_TYPES = {'image/jpeg', 'image/png', 'image/webp', 'application/pdf'}
 
 # ─── WhatsApp Business API (Meta Cloud API) ───────────────────────────────
 

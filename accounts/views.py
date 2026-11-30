@@ -11,7 +11,7 @@ from rest_framework.permissions import AllowAny, IsAuthenticated
 from rest_framework.response import Response
 from rest_framework_simplejwt.tokens import RefreshToken
 
-from .models import User, OTP
+from .models import User, OTP, LoginAttempt
 from .serializers import (
     UserSerializer, SignupSerializer, SendOtpSerializer,
     VerifyOtpSerializer, GoogleLoginSerializer,
@@ -338,6 +338,11 @@ def documents(request):
     if not doc_image:
         return Response({'error': 'doc_image is required'}, status=status.HTTP_400_BAD_REQUEST)
 
+    from payments.file_validators import validate_document_upload
+    err_response = validate_document_upload(doc_image)
+    if err_response:
+        return err_response
+
     doc, created = KYCDocument.objects.update_or_create(
         user=request.user, doc_type=doc_type,
         defaults={'doc_number': doc_number, 'doc_image': doc_image, 'status': 'pending', 'remarks': ''}
@@ -624,12 +629,32 @@ def login_password(request):
     if not phone or not password:
         return Response({'error': 'Phone and password required'}, status=status.HTTP_400_BAD_REQUEST)
 
+    # Check lockout
+    attempt, _ = LoginAttempt.objects.get_or_create(phone=phone)
+    if attempt.locked_until and attempt.locked_until > timezone.now():
+        wait = int((attempt.locked_until - timezone.now()).total_seconds() / 60) + 1
+        return Response({'error': f'Account locked. Try again in {wait} minute(s).'}, status=status.HTTP_429_TOO_MANY_REQUESTS)
+
     user = User.objects.filter(phone=phone).first()
     if not user:
         return Response({'error': 'User not found. Please sign up first.'}, status=status.HTTP_404_NOT_FOUND)
 
     if not user.check_password(password):
-        return Response({'error': 'Incorrect password'}, status=status.HTTP_401_UNAUTHORIZED)
+        attempt.attempt_count += 1
+        if attempt.attempt_count >= 5:
+            attempt.locked_until = timezone.now() + timedelta(minutes=15)
+        attempt.save()
+        remaining = max(0, 5 - attempt.attempt_count)
+        msg = 'Incorrect password.' if remaining > 0 else 'Too many failed attempts. Account locked for 15 minutes.'
+        return Response({'error': msg}, status=status.HTTP_401_UNAUTHORIZED)
+
+    # Success — reset attempts
+    attempt.attempt_count = 0
+    attempt.locked_until = None
+    attempt.save()
+
+    if not user.is_active:
+        return Response({'error': 'Account is deactivated. Contact support.'}, status=status.HTTP_403_FORBIDDEN)
 
     tokens = get_tokens_for_user(user)
     return Response({'tokens': tokens, 'user': UserSerializer(user).data})

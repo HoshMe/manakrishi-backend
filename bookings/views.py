@@ -1,9 +1,10 @@
 from django.db import models
 from django.utils import timezone
 from rest_framework import viewsets, status
-from rest_framework.decorators import action, api_view, permission_classes
-from rest_framework.response import Response
+from rest_framework.decorators import action, api_view, permission_classes, parser_classes
+from rest_framework.parsers import MultiPartParser, FormParser, JSONParser
 from rest_framework.permissions import IsAuthenticated, AllowAny
+from rest_framework.response import Response
 
 from accounts.models import User
 from .models import Booking
@@ -749,3 +750,566 @@ def dealer_stats(request):
         'pending': pending,
         'revenue': float(revenue),
     })
+
+
+# ─── Phase 11 — Overlap Prevention Helper ────────────────────────────────────
+
+def _check_machine_overlap(machine_id, rental_start, rental_end, exclude_booking_id=None):
+    """
+    Returns True if the machine has an accepted booking overlapping [rental_start, rental_end).
+    Uses select_for_update to prevent race conditions — must be called inside transaction.atomic().
+    Overlapping condition: existing.rental_start < rental_end AND existing.rental_end > rental_start
+    """
+    from .models import Booking
+    qs = Booking.objects.select_for_update().filter(
+        machine_id=machine_id,
+        status__in=['confirmed', 'operator_assigned', 'on_the_way', 'in_progress'],
+        rental_start__isnull=False,
+        rental_end__isnull=False,
+        rental_start__lt=rental_end,
+        rental_end__gt=rental_start,
+    )
+    if exclude_booking_id:
+        qs = qs.exclude(booking_id=exclude_booking_id)
+    return qs.exists()
+
+
+# ─── Phase 11 — Machine Marketplace (Farmer-facing) ──────────────────────────
+
+@api_view(['GET'])
+@permission_classes([IsAuthenticated])
+def machine_marketplace(request):
+    """
+    Farmer-facing machine discovery.
+    Filters: machine_type, district, state, date (checks blocked dates + accepted bookings).
+    Returns paginated list of available machines with operator info.
+    """
+    from accounts.models import Machine, MachineBlockedDate
+    from accounts.serializers import MachineSerializer
+    from django.db.models import Q
+
+    qs = Machine.objects.filter(
+        is_active=True,
+        availability_status='available',
+        operator__is_verified=True,
+    ).select_related('operator').prefetch_related('photos')
+
+    machine_type = request.query_params.get('machine_type', '').strip()
+    district = request.query_params.get('district', '').strip()
+    state = request.query_params.get('state', '').strip()
+    date_str = request.query_params.get('date', '').strip()
+
+    if machine_type:
+        qs = qs.filter(machine_type=machine_type)
+    if district:
+        qs = qs.filter(operating_district__iexact=district)
+    elif request.user.district:
+        qs = qs.filter(operating_district__iexact=request.user.district)
+    if state:
+        qs = qs.filter(operating_state__iexact=state)
+
+    # Filter out machines blocked on the requested date
+    if date_str:
+        try:
+            from datetime import date as date_cls
+            check_date = date_cls.fromisoformat(date_str)
+            blocked_machine_ids = MachineBlockedDate.objects.filter(
+                blocked_date=check_date
+            ).values_list('machine_id', flat=True)
+            # Also exclude machines with accepted bookings on that date
+            booked_machine_ids = Booking.objects.filter(
+                status__in=['confirmed', 'operator_assigned', 'on_the_way', 'in_progress'],
+                scheduled_date=check_date,
+            ).exclude(machine__isnull=True).values_list('machine_id', flat=True)
+            qs = qs.exclude(id__in=list(blocked_machine_ids) + list(booked_machine_ids))
+        except ValueError:
+            pass
+
+    # Pagination
+    from rest_framework.pagination import PageNumberPagination
+    paginator = PageNumberPagination()
+    paginator.page_size = 20
+    page = paginator.paginate_queryset(qs, request)
+    serializer = MachineSerializer(page, many=True)
+    return paginator.get_paginated_response(serializer.data)
+
+
+@api_view(['GET'])
+@permission_classes([IsAuthenticated])
+def machine_detail(request, machine_id):
+    """Machine detail view — any authenticated user."""
+    from accounts.models import Machine
+    from accounts.serializers import MachineSerializer
+    try:
+        machine = Machine.objects.select_related('operator').prefetch_related('photos', 'blocked_dates').get(
+            id=machine_id, is_active=True
+        )
+    except Machine.DoesNotExist:
+        return Response({'error': 'Machine not found'}, status=status.HTTP_404_NOT_FOUND)
+    data = MachineSerializer(machine).data
+    # Add upcoming bookings count (public info only)
+    data['upcoming_bookings'] = Booking.objects.filter(
+        machine=machine,
+        status__in=['confirmed', 'operator_assigned', 'on_the_way', 'in_progress'],
+    ).count()
+    return Response(data)
+
+
+@api_view(['GET'])
+@permission_classes([IsAuthenticated])
+def machine_availability(request, machine_id):
+    """
+    Return blocked dates and accepted booking dates for a machine.
+    Used by farmer to check availability before booking.
+    """
+    from accounts.models import Machine, MachineBlockedDate
+    try:
+        machine = Machine.objects.get(id=machine_id, is_active=True)
+    except Machine.DoesNotExist:
+        return Response({'error': 'Machine not found'}, status=status.HTTP_404_NOT_FOUND)
+
+    blocked = list(
+        MachineBlockedDate.objects.filter(machine=machine).values_list('blocked_date', flat=True)
+    )
+    booked_dates = list(
+        Booking.objects.filter(
+            machine=machine,
+            status__in=['confirmed', 'operator_assigned', 'on_the_way', 'in_progress'],
+        ).values_list('scheduled_date', flat=True)
+    )
+    return Response({
+        'machine_id': machine_id,
+        'availability_status': machine.availability_status,
+        'blocked_dates': [str(d) for d in blocked],
+        'booked_dates': [str(d) for d in booked_dates],
+    })
+
+
+# ─── Phase 11 — Machine Management (Operator-facing) ─────────────────────────
+
+@api_view(['GET', 'POST', 'PATCH', 'DELETE'])
+@permission_classes([IsAuthenticated])
+def operator_machines(request, machine_id=None):
+    """
+    Operator manages their own machines.
+    GET    — list own machines (or single if machine_id given)
+    POST   — register new machine (operator must be verified)
+    PATCH  — update own machine
+    DELETE — deactivate own machine
+    """
+    from accounts.models import Machine
+    from accounts.serializers import MachineSerializer
+
+    if request.method == 'GET':
+        if machine_id:
+            try:
+                machine = Machine.objects.prefetch_related('photos', 'blocked_dates').get(
+                    id=machine_id, operator=request.user
+                )
+            except Machine.DoesNotExist:
+                return Response({'error': 'Not found'}, status=status.HTTP_404_NOT_FOUND)
+            return Response(MachineSerializer(machine).data)
+
+        # Admin/manager can view any operator's machines
+        target_id = request.query_params.get('operator_id')
+        if target_id and request.user.role in ('manager', 'admin'):
+            qs = Machine.objects.filter(operator_id=target_id).prefetch_related('photos')
+        else:
+            qs = Machine.objects.filter(operator=request.user).prefetch_related('photos')
+        return Response(MachineSerializer(qs, many=True).data)
+
+    if request.method == 'POST':
+        if request.user.role != 'operator':
+            return Response({'error': 'Only operators can register machines'}, status=status.HTTP_403_FORBIDDEN)
+        if not request.user.is_verified:
+            return Response(
+                {'error': 'Your account must be KYC-verified before registering machines'},
+                status=status.HTTP_403_FORBIDDEN
+            )
+        machine_type = request.data.get('machine_type', '')
+        valid_types = [c[0] for c in Machine.MACHINE_TYPE_CHOICES]
+        if machine_type not in valid_types:
+            return Response({'error': f'machine_type must be one of: {valid_types}'}, status=status.HTTP_400_BAD_REQUEST)
+
+        machine = Machine.objects.create(
+            operator=request.user,
+            machine_type=machine_type,
+            brand=request.data.get('brand', ''),
+            model_name=request.data.get('model_name', ''),
+            registration_number=request.data.get('registration_number', ''),
+            description=request.data.get('description', ''),
+            specifications=request.data.get('specifications', ''),
+            manufacturing_year=request.data.get('manufacturing_year') or None,
+            rental_price=request.data.get('rental_price') or None,
+            pricing_unit=request.data.get('pricing_unit', 'per_acre'),
+            operating_state=request.data.get('operating_state', request.user.state or ''),
+            operating_district=request.data.get('operating_district', request.user.district or ''),
+        )
+        return Response(MachineSerializer(machine).data, status=status.HTTP_201_CREATED)
+
+    if request.method == 'PATCH':
+        if not machine_id:
+            machine_id = request.data.get('id')
+        try:
+            machine = Machine.objects.get(id=machine_id, operator=request.user)
+        except Machine.DoesNotExist:
+            return Response({'error': 'Not found or not your machine'}, status=status.HTTP_404_NOT_FOUND)
+
+        updatable = [
+            'brand', 'model_name', 'registration_number', 'description',
+            'specifications', 'manufacturing_year', 'rental_price', 'pricing_unit',
+            'operating_state', 'operating_district', 'availability_status', 'is_active',
+        ]
+        for field in updatable:
+            if field in request.data:
+                setattr(machine, field, request.data[field])
+        machine.save()
+        return Response(MachineSerializer(machine).data)
+
+    if request.method == 'DELETE':
+        if not machine_id:
+            machine_id = request.data.get('id')
+        try:
+            machine = Machine.objects.get(id=machine_id, operator=request.user)
+        except Machine.DoesNotExist:
+            return Response({'error': 'Not found or not your machine'}, status=status.HTTP_404_NOT_FOUND)
+        machine.is_active = False
+        machine.save(update_fields=['is_active', 'updated_at'])
+        return Response({'status': 'deactivated'})
+
+
+@api_view(['POST', 'DELETE'])
+@permission_classes([IsAuthenticated])
+@parser_classes([MultiPartParser, FormParser, JSONParser])
+def machine_photos(request, machine_id):
+    """Upload or delete machine photos. Operator owns the machine."""
+    from accounts.models import Machine, MachinePhoto
+    from payments.file_validators import validate_image_upload
+
+    try:
+        machine = Machine.objects.get(id=machine_id, operator=request.user)
+    except Machine.DoesNotExist:
+        return Response({'error': 'Not found or not your machine'}, status=status.HTTP_404_NOT_FOUND)
+
+    if request.method == 'POST':
+        photo_file = request.FILES.get('photo')
+        if not photo_file:
+            return Response({'error': 'photo file is required'}, status=status.HTTP_400_BAD_REQUEST)
+        err = validate_image_upload(photo_file)
+        if err:
+            return err
+        is_primary = request.data.get('is_primary', 'false').lower() == 'true'
+        if is_primary:
+            MachinePhoto.objects.filter(machine=machine).update(is_primary=False)
+        photo = MachinePhoto.objects.create(
+            machine=machine,
+            photo=photo_file,
+            caption=request.data.get('caption', ''),
+            is_primary=is_primary,
+        )
+        return Response({'id': photo.id, 'is_primary': photo.is_primary}, status=status.HTTP_201_CREATED)
+
+    # DELETE
+    photo_id = request.data.get('photo_id')
+    MachinePhoto.objects.filter(id=photo_id, machine=machine).delete()
+    return Response({'status': 'deleted'})
+
+
+@api_view(['GET', 'POST', 'DELETE'])
+@permission_classes([IsAuthenticated])
+def machine_blocked_dates(request, machine_id):
+    """Operator manages blocked dates for their machine."""
+    from accounts.models import Machine, MachineBlockedDate
+
+    try:
+        machine = Machine.objects.get(id=machine_id, operator=request.user)
+    except Machine.DoesNotExist:
+        return Response({'error': 'Not found or not your machine'}, status=status.HTTP_404_NOT_FOUND)
+
+    if request.method == 'GET':
+        dates = MachineBlockedDate.objects.filter(machine=machine).values('id', 'blocked_date', 'reason')
+        return Response(list(dates))
+
+    if request.method == 'POST':
+        blocked_date = request.data.get('blocked_date')
+        if not blocked_date:
+            return Response({'error': 'blocked_date (YYYY-MM-DD) is required'}, status=status.HTTP_400_BAD_REQUEST)
+        bd, created = MachineBlockedDate.objects.get_or_create(
+            machine=machine, blocked_date=blocked_date,
+            defaults={'reason': request.data.get('reason', '')}
+        )
+        return Response({'id': bd.id, 'blocked_date': str(bd.blocked_date), 'created': created},
+                        status=status.HTTP_201_CREATED if created else status.HTTP_200_OK)
+
+    # DELETE
+    blocked_date = request.data.get('blocked_date')
+    MachineBlockedDate.objects.filter(machine=machine, blocked_date=blocked_date).delete()
+    return Response({'status': 'unblocked'})
+
+
+# ─── Phase 11 — Booking with Overlap Prevention ───────────────────────────────
+
+@api_view(['POST'])
+@permission_classes([IsAuthenticated])
+def create_machine_booking(request):
+    """
+    Create a booking for a specific machine with overlap prevention.
+    Validates:
+      - Machine exists and is active
+      - Machine operator is verified
+      - Date is not blocked
+      - No overlapping accepted bookings (select_for_update)
+    """
+    from accounts.models import Machine, MachineBlockedDate
+    from django.db import transaction as db_transaction
+
+    machine_id = request.data.get('machine_id')
+    if not machine_id:
+        return Response({'error': 'machine_id is required'}, status=status.HTTP_400_BAD_REQUEST)
+
+    try:
+        machine = Machine.objects.select_related('operator').get(id=machine_id, is_active=True)
+    except Machine.DoesNotExist:
+        return Response({'error': 'Machine not found or unavailable'}, status=status.HTTP_404_NOT_FOUND)
+
+    if not machine.operator.is_verified:
+        return Response({'error': 'Machine operator is not verified'}, status=status.HTTP_400_BAD_REQUEST)
+
+    if machine.availability_status == 'unavailable':
+        return Response({'error': 'Machine is currently unavailable'}, status=status.HTTP_400_BAD_REQUEST)
+
+    scheduled_date = request.data.get('scheduled_date')
+    if not scheduled_date:
+        return Response({'error': 'scheduled_date is required'}, status=status.HTTP_400_BAD_REQUEST)
+
+    # Check blocked dates
+    if MachineBlockedDate.objects.filter(machine=machine, blocked_date=scheduled_date).exists():
+        return Response({'error': 'Machine is not available on this date'}, status=status.HTTP_400_BAD_REQUEST)
+
+    # Parse rental period for overlap check
+    rental_start_str = request.data.get('rental_start')
+    rental_end_str = request.data.get('rental_end')
+    rental_start = None
+    rental_end = None
+
+    if rental_start_str and rental_end_str:
+        from django.utils.dateparse import parse_datetime
+        rental_start = parse_datetime(rental_start_str)
+        rental_end = parse_datetime(rental_end_str)
+        if not rental_start or not rental_end:
+            return Response({'error': 'rental_start and rental_end must be ISO datetime strings'}, status=status.HTTP_400_BAD_REQUEST)
+        if rental_end <= rental_start:
+            return Response({'error': 'rental_end must be after rental_start'}, status=status.HTTP_400_BAD_REQUEST)
+
+    service = request.data.get('service', '')
+    valid_services = [c[0] for c in Booking.SERVICE_CHOICES]
+    if service not in valid_services:
+        return Response({'error': f'service must be one of: {valid_services}'}, status=status.HTTP_400_BAD_REQUEST)
+
+    required = ['crop', 'area_acres', 'scheduled_time', 'location_address']
+    missing = [f for f in required if not request.data.get(f)]
+    if missing:
+        return Response({'error': f'Missing fields: {missing}'}, status=status.HTTP_400_BAD_REQUEST)
+
+    with db_transaction.atomic():
+        # Overlap check with row-level lock
+        if rental_start and rental_end:
+            if _check_machine_overlap(machine_id, rental_start, rental_end):
+                return Response(
+                    {'error': 'Machine is already booked for this time period'},
+                    status=status.HTTP_409_CONFLICT
+                )
+
+        # Compute amount from machine rental price or service pricing
+        from .models import ServicePricing
+        DEFAULT_PRICING = {
+            'drone_spraying': 600, 'tractor_rental': 700, 'rotavator': 500,
+            'harvester': 1000, 'seed_drill': 400, 'water_tanker': 800,
+            'cultivator': 450, 'fertilizer_spraying': 550,
+        }
+        if machine.rental_price:
+            price_per_unit = float(machine.rental_price)
+        else:
+            db_prices = {p.service: float(p.price_per_acre) for p in ServicePricing.objects.all()}
+            price_per_unit = db_prices.get(service, DEFAULT_PRICING.get(service, 0))
+
+        area = float(request.data.get('area_acres', 1))
+        amount = round(price_per_unit * area, 2)
+
+        booking = Booking.objects.create(
+            farmer=request.user,
+            machine=machine,
+            operator=machine.operator,
+            service=service,
+            crop=request.data['crop'],
+            area_acres=area,
+            scheduled_date=scheduled_date,
+            scheduled_time=request.data['scheduled_time'],
+            location_address=request.data['location_address'],
+            location_lat=request.data.get('location_lat') or None,
+            location_lng=request.data.get('location_lng') or None,
+            spray_type=request.data.get('spray_type', ''),
+            rental_start=rental_start,
+            rental_end=rental_end,
+            status='pending',
+            amount=amount,
+        )
+
+    from notifications.tasks import send_booking_notification
+    send_booking_notification.delay(booking.id, 'booking_confirmed')
+    from bookings.serializers import BookingSerializer
+    return Response(BookingSerializer(booking).data, status=status.HTTP_201_CREATED)
+
+
+@api_view(['POST'])
+@permission_classes([IsAuthenticated])
+def accept_machine_booking(request):
+    """
+    Operator accepts a machine booking with overlap re-validation.
+    Uses select_for_update to prevent race conditions.
+    """
+    from django.db import transaction as db_transaction
+
+    booking_id = request.data.get('booking_id')
+    if request.user.role != 'operator':
+        return Response({'error': 'Only operators can accept bookings'}, status=status.HTTP_403_FORBIDDEN)
+
+    with db_transaction.atomic():
+        try:
+            booking = Booking.objects.select_for_update().get(
+                booking_id=booking_id, operator=request.user, status='pending'
+            )
+        except Booking.DoesNotExist:
+            return Response({'error': 'Booking not found or not available'}, status=status.HTTP_404_NOT_FOUND)
+
+        # Re-validate overlap at accept time
+        if booking.machine_id and booking.rental_start and booking.rental_end:
+            if _check_machine_overlap(
+                booking.machine_id, booking.rental_start, booking.rental_end,
+                exclude_booking_id=booking.booking_id
+            ):
+                return Response(
+                    {'error': 'Machine is already booked for this time period'},
+                    status=status.HTTP_409_CONFLICT
+                )
+
+        booking.status = 'confirmed'
+        if booking.dealer:
+            from .models import CommissionRule
+            rate = CommissionRule.get_rate(booking.service, booking.farmer.district or '')
+            booking.commission_amount = round(float(booking.amount) * rate / 100, 2)
+        booking.save()
+
+    from notifications.tasks import send_booking_notification
+    send_booking_notification.delay(booking.id, 'operator_assigned')
+    return Response({'status': 'accepted', 'booking_id': booking.booking_id})
+
+
+@api_view(['POST'])
+@permission_classes([IsAuthenticated])
+def confirm_handover(request):
+    """
+    Operator confirms machine handover to farmer.
+    Transitions: confirmed/operator_assigned → on_the_way or in_progress.
+    """
+    booking_id = request.data.get('booking_id')
+    if request.user.role != 'operator':
+        return Response({'error': 'Only operators can confirm handover'}, status=status.HTTP_403_FORBIDDEN)
+
+    booking = Booking.objects.filter(
+        booking_id=booking_id, operator=request.user,
+        status__in=['confirmed', 'operator_assigned', 'on_the_way']
+    ).first()
+    if not booking:
+        return Response({'error': 'Booking not found or not in correct status'}, status=status.HTTP_404_NOT_FOUND)
+
+    booking.handover_at = timezone.now()
+    booking.handover_by = request.user
+    booking.status = 'in_progress'
+    booking.operator_notes = request.data.get('notes', booking.operator_notes)
+    booking.save(update_fields=['handover_at', 'handover_by', 'status', 'operator_notes', 'updated_at'])
+
+    from notifications.tasks import send_booking_notification
+    send_booking_notification.delay(booking.id, 'in_progress')
+    return Response({'status': 'handover_confirmed', 'handover_at': booking.handover_at.isoformat()})
+
+
+@api_view(['POST'])
+@permission_classes([IsAuthenticated])
+def confirm_return(request):
+    """
+    Operator confirms machine return / service completion.
+    Transitions: in_progress → completed.
+    Releases machine availability.
+    """
+    booking_id = request.data.get('booking_id')
+    if request.user.role != 'operator':
+        return Response({'error': 'Only operators can confirm return'}, status=status.HTTP_403_FORBIDDEN)
+
+    booking = Booking.objects.filter(
+        booking_id=booking_id, operator=request.user, status='in_progress'
+    ).first()
+    if not booking:
+        return Response({'error': 'Booking not found or not in_progress'}, status=status.HTTP_404_NOT_FOUND)
+
+    booking.returned_at = timezone.now()
+    booking.completed_at = timezone.now()
+    booking.status = 'completed'
+    booking.operator_notes = request.data.get('notes', booking.operator_notes)
+    booking.save(update_fields=['returned_at', 'completed_at', 'status', 'operator_notes', 'updated_at'])
+
+    # Release machine availability
+    if booking.machine:
+        from accounts.models import Machine
+        Machine.objects.filter(id=booking.machine_id, availability_status='booked').update(
+            availability_status='available'
+        )
+
+    from notifications.tasks import send_booking_notification
+    send_booking_notification.delay(booking.id, 'completed')
+    return Response({'status': 'completed', 'returned_at': booking.returned_at.isoformat()})
+
+
+# ─── Phase 11 — Admin Machine Management ─────────────────────────────────────
+
+@api_view(['GET', 'PATCH'])
+@permission_classes([IsAuthenticated])
+def admin_machines(request, machine_id=None):
+    """Admin/manager: list all machines or update a specific machine."""
+    from accounts.models import Machine
+    from accounts.serializers import MachineSerializer
+
+    if request.user.role not in ('admin', 'manager'):
+        return Response({'error': 'Not authorized'}, status=status.HTTP_403_FORBIDDEN)
+
+    if request.method == 'GET':
+        qs = Machine.objects.select_related('operator').prefetch_related('photos').all()
+        machine_type = request.query_params.get('machine_type', '')
+        district = request.query_params.get('district', '')
+        is_active = request.query_params.get('is_active', '')
+        if machine_type:
+            qs = qs.filter(machine_type=machine_type)
+        if district:
+            qs = qs.filter(operating_district__iexact=district)
+        if is_active in ('true', 'false'):
+            qs = qs.filter(is_active=is_active == 'true')
+        if machine_id:
+            try:
+                machine = qs.get(id=machine_id)
+                return Response(MachineSerializer(machine).data)
+            except Machine.DoesNotExist:
+                return Response({'error': 'Not found'}, status=status.HTTP_404_NOT_FOUND)
+        return Response(MachineSerializer(qs, many=True).data)
+
+    # PATCH — activate/deactivate
+    try:
+        machine = Machine.objects.get(id=machine_id)
+    except Machine.DoesNotExist:
+        return Response({'error': 'Not found'}, status=status.HTTP_404_NOT_FOUND)
+    if 'is_active' in request.data:
+        machine.is_active = request.data['is_active']
+        machine.save(update_fields=['is_active', 'updated_at'])
+    if 'availability_status' in request.data:
+        machine.availability_status = request.data['availability_status']
+        machine.save(update_fields=['availability_status', 'updated_at'])
+    return Response(MachineSerializer(machine).data)
