@@ -1212,25 +1212,23 @@ def reverse_allocation(request, allocation_id):
     if not reason:
         return Response({'error': 'reason is required for reversal'}, status=status.HTTP_400_BAD_REQUEST)
 
-    try:
-        alloc = CommissionAllocation.objects.select_related('pool').get(pk=allocation_id)
-    except CommissionAllocation.DoesNotExist:
-        return Response({'error': 'Allocation not found'}, status=status.HTTP_404_NOT_FOUND)
-
-    if alloc.status == 'reversed':
-        return Response({'error': 'Allocation already reversed'}, status=status.HTTP_400_BAD_REQUEST)
-
-    # Check for duplicate reversal
-    if CommissionReversal.objects.filter(allocation=alloc).exists():
-        return Response({'error': 'Reversal already exists for this allocation'}, status=status.HTTP_400_BAD_REQUEST)
-
-    # Determine already-paid amount
-    already_paid = Decimal('0')
-    paid_payout = alloc.payouts.filter(status='paid').first()
-    if paid_payout:
-        already_paid = paid_payout.amount
-
     with transaction.atomic():
+        try:
+            alloc = CommissionAllocation.objects.select_for_update().select_related('pool').get(pk=allocation_id)
+        except CommissionAllocation.DoesNotExist:
+            return Response({'error': 'Allocation not found'}, status=status.HTTP_404_NOT_FOUND)
+
+        if alloc.status == 'reversed':
+            return Response({'error': 'Allocation already reversed'}, status=status.HTTP_400_BAD_REQUEST)
+
+        if CommissionReversal.objects.filter(allocation=alloc).exists():
+            return Response({'error': 'Reversal already exists for this allocation'}, status=status.HTTP_400_BAD_REQUEST)
+
+        already_paid = Decimal('0')
+        paid_payout = alloc.payouts.filter(status='paid').first()
+        if paid_payout:
+            already_paid = paid_payout.amount
+
         reversal = CommissionReversal.objects.create(
             allocation=alloc,
             reason=reason,
@@ -1238,7 +1236,6 @@ def reverse_allocation(request, allocation_id):
             already_paid_amount=already_paid,
             reversed_by=request.user,
         )
-        # Release allocated amount back to pool atomically
         CommissionPool.objects.filter(pk=alloc.pool_id).update(
             allocated_amount=models.F('allocated_amount') - alloc.commission_amount
         )
