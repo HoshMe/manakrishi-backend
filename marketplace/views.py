@@ -176,7 +176,7 @@ def crop_varieties(request):
 # ─── Farmer Produce Listings ──────────────────────────────────────────────────
 
 @api_view(['GET', 'POST'])
-@permission_classes([IsAuthenticated])
+@permission_classes([AllowAny])
 def produce_listings(request):
     if request.method == 'GET':
         qs = ProduceListing.objects.filter(status='active').select_related('farmer', 'crop_variety__category').prefetch_related('images')
@@ -191,6 +191,8 @@ def produce_listings(request):
             qs = qs.filter(crop_variety_id=variety)
         return Response(ProduceListingSerializer(qs, many=True).data)
 
+    if not request.user.is_authenticated:
+        return Response({'error': 'Authentication required'}, status=status.HTTP_401_UNAUTHORIZED)
     serializer = ProduceListingSerializer(data=request.data)
     serializer.is_valid(raise_exception=True)
     listing = serializer.save(farmer=request.user)

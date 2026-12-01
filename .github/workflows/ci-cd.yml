@@ -60,9 +60,6 @@ jobs:
           python manage.py test --verbosity=1 --parallel
 
   # ─── Mobile E2E (self-hosted, physical device required) ────────────────────
-  # This job runs only when explicitly triggered via workflow_dispatch or
-  # when the commit message contains [e2e]. It requires a self-hosted runner
-  # with an Android device attached and Maestro installed.
   mobile-e2e:
     needs: test
     runs-on: self-hosted
@@ -117,7 +114,6 @@ jobs:
           key: ${{ secrets.LIGHTSAIL_SSH_KEY }}
           envs: ENV_PROD,FIREBASE_CREDENTIALS
           script: |
-            # Install Docker if not present
             if ! command -v docker &> /dev/null; then
               curl -fsSL https://get.docker.com | sudo sh
               sudo usermod -aG docker $USER
@@ -125,17 +121,14 @@ jobs:
               sudo systemctl start docker
             fi
 
-            # Install Docker Compose plugin if not present
             if ! sudo docker compose version &> /dev/null 2>&1; then
               sudo apt-get update && sudo apt-get install -y docker-compose-plugin git
             fi
 
-            # Setup app directory
             sudo mkdir -p /opt/manakrishi
             sudo chown $USER:$USER /opt/manakrishi
             cd /opt/manakrishi
 
-            # Clone or pull
             if [ -d .git ]; then
               git fetch origin main
               git reset --hard origin/main
@@ -143,175 +136,17 @@ jobs:
               git clone https://github.com/${{ github.repository }}.git .
             fi
 
-            # Write env and firebase creds
             printf '%s' "${{ secrets.ENV_PROD }}" > .env.prod
             echo '${{ secrets.FIREBASE_CREDENTIALS }}' > firebase-credentials.json
 
-            # Deploy
             sudo docker compose -f docker-compose.prod.yml down 2>/dev/null || true
             sudo docker compose -f docker-compose.prod.yml up --build -d
 
-            # Wait for db to be healthy then migrate
             sleep 20
             sudo docker compose -f docker-compose.prod.yml exec -T web python manage.py migrate --noinput
             sudo docker compose -f docker-compose.prod.yml exec -T web python manage.py collectstatic --noinput 2>/dev/null || true
 
-            # Cleanup
             sudo docker image prune -f
-
-            # Restart nginx to pick up latest nginx.conf (SSL config is baked in)
-            sudo docker compose -f docker-compose.prod.yml up -d nginx
-
-            echo "✅ Deployed"
-
-      - name: Health check
-        run: |
-          sleep 10
-          HTTP_CODE=$(curl -s -o /dev/null -w "%{http_code}" https://api.manakrishi.in/health/ || echo "000")
-          echo "Health check returned: $HTTP_CODE"
-
-  # ─── Deploy Staging ────────────────────────────────────────────────────────
-  deploy-staging:
-    needs: test
-    runs-on: ubuntu-latest
-    if: github.event_name == 'push' && github.ref == 'refs/heads/develop'
-    environment: staging
-
-    steps:
-      - name: Deploy staging
-        uses: appleboy/ssh-action@v1
-        with:
-          host: ${{ secrets.LIGHTSAIL_HOST }}
-          username: ${{ secrets.LIGHTSAIL_USER }}
-          key: ${{ secrets.LIGHTSAIL_SSH_KEY }}
-          script: |
-            sudo mkdir -p /opt/manakrishi-staging
-            sudo chown $USER:$USER /opt/manakrishi-staging
-            cd /opt/manakrishi-staging
-
-            if [ -d .git ]; then
-              git fetch origin develop
-              git reset --hard origin/develop
-            else
-              git clone -b develop https://github.com/${{ github.repository }}.git .
-            fi
-
-            sudo docker compose -f docker-compose.prod.yml down 2>/dev/null || true
-            sudo docker compose -f docker-compose.prod.yml up --build -d
-            sleep 15
-            sudo docker compose -f docker-compose.prod.yml exec -T web python manage.py migrate --noinput
-            sudo docker image prune -f
-            echo "✅ Staging deployed"
-
-    runs-on: ubuntu-latest
-    services:
-      postgres:
-        image: postgres:16-alpine
-        env:
-          POSTGRES_DB: manakrishi_test
-          POSTGRES_USER: postgres
-          POSTGRES_PASSWORD: postgres
-        ports:
-          - 5432:5432
-        options: >-
-          --health-cmd pg_isready
-          --health-interval 10s
-          --health-timeout 5s
-          --health-retries 5
-      redis:
-        image: redis:7-alpine
-        ports:
-          - 6379:6379
-
-    steps:
-      - uses: actions/checkout@v4
-
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.12'
-          cache: 'pip'
-
-      - name: Install dependencies
-        run: pip install -r requirements.txt
-
-      - name: Run checks and tests
-        env:
-          DB_NAME: manakrishi_test
-          DB_USER: postgres
-          DB_PASSWORD: postgres
-          DB_HOST: localhost
-          DB_PORT: 5432
-          REDIS_URL: redis://localhost:6379/0
-          DJANGO_SECRET_KEY: ci-test-secret-key-must-be-at-least-50-chars-long-for-jwt
-          DEBUG: True
-          RAZORPAY_KEY_ID: rzp_test_placeholder
-          RAZORPAY_KEY_SECRET: placeholder_secret
-          RAZORPAY_WEBHOOK_SECRET: ci-webhook-secret
-          API_KEYS: mk-ci-test-key
-        run: |
-          python manage.py check
-          python manage.py makemigrations --check --dry-run
-          python manage.py test --verbosity=1 --parallel
-
-  # ─── Deploy to Production ──────────────────────────────────────────────────
-  deploy:
-    needs: test
-    runs-on: ubuntu-latest
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-    environment: production
-
-    steps:
-      - name: Deploy to Lightsail
-        uses: appleboy/ssh-action@v1
-        with:
-          host: ${{ secrets.LIGHTSAIL_HOST }}
-          username: ${{ secrets.LIGHTSAIL_USER }}
-          key: ${{ secrets.LIGHTSAIL_SSH_KEY }}
-          envs: ENV_PROD,FIREBASE_CREDENTIALS
-          script: |
-            # Install Docker if not present
-            if ! command -v docker &> /dev/null; then
-              curl -fsSL https://get.docker.com | sudo sh
-              sudo usermod -aG docker $USER
-              sudo systemctl enable docker
-              sudo systemctl start docker
-            fi
-
-            # Install Docker Compose plugin if not present
-            if ! sudo docker compose version &> /dev/null 2>&1; then
-              sudo apt-get update && sudo apt-get install -y docker-compose-plugin git
-            fi
-
-            # Setup app directory
-            sudo mkdir -p /opt/manakrishi
-            sudo chown $USER:$USER /opt/manakrishi
-            cd /opt/manakrishi
-
-            # Clone or pull
-            if [ -d .git ]; then
-              git fetch origin main
-              git reset --hard origin/main
-            else
-              git clone https://github.com/${{ github.repository }}.git .
-            fi
-
-            # Write env and firebase creds
-            printf '%s' "${{ secrets.ENV_PROD }}" > .env.prod
-            echo '${{ secrets.FIREBASE_CREDENTIALS }}' > firebase-credentials.json
-
-            # Deploy
-            sudo docker compose -f docker-compose.prod.yml down 2>/dev/null || true
-            sudo docker compose -f docker-compose.prod.yml up --build -d
-
-            # Wait for db to be healthy then migrate
-            sleep 20
-            sudo docker compose -f docker-compose.prod.yml exec -T web python manage.py migrate --noinput
-            sudo docker compose -f docker-compose.prod.yml exec -T web python manage.py collectstatic --noinput 2>/dev/null || true
-
-            # Cleanup
-            sudo docker image prune -f
-
-            # Restart nginx to pick up latest nginx.conf (SSL config is baked in)
             sudo docker compose -f docker-compose.prod.yml up -d nginx
 
             echo "✅ Deployed"
