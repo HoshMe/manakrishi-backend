@@ -854,22 +854,6 @@ def buyer_offer_counter(request, offer_id):
     profile, err = _require_active_buyer(request)
     if err:
         return err
-    try:
-        offer = BuyerOffer.objects.select_for_update().get(pk=offer_id, buyer=profile)
-    except BuyerOffer.DoesNotExist:
-        return Response({'error': 'Not found'}, status=404)
-
-    if offer.status not in ('pending', 'countered'):
-        return Response({'error': f'Cannot counter offer in status={offer.status}'}, status=400)
-    if _is_offer_expired(offer):
-        offer.status = 'expired'
-        offer.save(update_fields=['status', 'updated_at'])
-        return Response({'error': 'Offer has expired'}, status=400)
-
-    # Buyer can only counter if last action was by FPO
-    last_rev = offer.revisions.order_by('-revision_number').first()
-    if last_rev and last_rev.submitted_by_role == 'buyer' and last_rev.action not in ('initial_offer',):
-        return Response({'error': 'Waiting for FPO response'}, status=400)
 
     quantity_raw = request.data.get('quantity')
     price_raw = request.data.get('price_per_unit')
@@ -882,7 +866,22 @@ def buyer_offer_counter(request, offer_id):
         return Response({'error': 'quantity and price_per_unit must be numbers'}, status=400)
 
     with transaction.atomic():
-        offer = BuyerOffer.objects.select_for_update().get(pk=offer_id)
+        try:
+            offer = BuyerOffer.objects.select_for_update().get(pk=offer_id, buyer=profile)
+        except BuyerOffer.DoesNotExist:
+            return Response({'error': 'Not found'}, status=404)
+
+        if offer.status not in ('pending', 'countered'):
+            return Response({'error': f'Cannot counter offer in status={offer.status}'}, status=400)
+        if _is_offer_expired(offer):
+            offer.status = 'expired'
+            offer.save(update_fields=['status', 'updated_at'])
+            return Response({'error': 'Offer has expired'}, status=400)
+
+        last_rev = offer.revisions.order_by('-revision_number').first()
+        if last_rev and last_rev.submitted_by_role == 'buyer' and last_rev.action not in ('initial_offer',):
+            return Response({'error': 'Waiting for FPO response'}, status=400)
+
         next_rev = (last_rev.revision_number + 1) if last_rev else 1
         rev = OfferRevision.objects.create(
             offer=offer,
