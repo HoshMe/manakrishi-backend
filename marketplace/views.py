@@ -344,11 +344,6 @@ def update_inventory(request, pk):
     - Cannot reduce below reserved_quantity (prevents overselling).
     - Records stock movement in ProduceStockHistory.
     """
-    try:
-        listing = ProduceListing.objects.select_for_update().get(pk=pk, farmer=request.user)
-    except ProduceListing.DoesNotExist:
-        return Response({'error': 'Listing not found or not yours'}, status=status.HTTP_404_NOT_FOUND)
-
     new_qty_raw = request.data.get('available_quantity')
     reason = request.data.get('reason', '')
 
@@ -363,15 +358,19 @@ def update_inventory(request, pk):
     if new_qty < 0:
         return Response({'error': 'Quantity cannot be negative'}, status=status.HTTP_400_BAD_REQUEST)
 
-    if new_qty < float(listing.reserved_quantity):
-        return Response({
-            'error': f'Cannot reduce below reserved quantity ({listing.reserved_quantity} {listing.unit}). Cancel or adjust collection orders first.'
-        }, status=status.HTTP_400_BAD_REQUEST)
-
     with transaction.atomic():
+        try:
+            listing = ProduceListing.objects.select_for_update().get(pk=pk, farmer=request.user)
+        except ProduceListing.DoesNotExist:
+            return Response({'error': 'Listing not found or not yours'}, status=status.HTTP_404_NOT_FOUND)
+
+        if new_qty < float(listing.reserved_quantity):
+            return Response({
+                'error': f'Cannot reduce below reserved quantity ({listing.reserved_quantity} {listing.unit}). Cancel or adjust collection orders first.'
+            }, status=status.HTTP_400_BAD_REQUEST)
+
         old_qty = listing.available_quantity
         listing.available_quantity = new_qty
-        # Auto-update status
         if new_qty == 0:
             listing.status = 'sold'
         elif listing.status == 'sold' and new_qty > 0:
