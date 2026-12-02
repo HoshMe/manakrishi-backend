@@ -53,7 +53,7 @@ jobs:
           RAZORPAY_KEY_ID: rzp_test_placeholder
           RAZORPAY_KEY_SECRET: placeholder_secret
           RAZORPAY_WEBHOOK_SECRET: ci-webhook-secret
-          API_KEYS: mk-ci-test-key
+          API_KEYS: mk-ci-test-key,mk-dev-key-2024
         run: |
           python manage.py check
           python manage.py makemigrations --check --dry-run
