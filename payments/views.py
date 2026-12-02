@@ -984,30 +984,39 @@ def commission_allocations(request):
             'effective_date': active_config.effective_date.isoformat() if active_config.effective_date else None,
         }
 
-    with transaction.atomic():
-        # Row-level lock on pool to prevent concurrent over-allocation
-        pool = CommissionPool.objects.select_for_update().get(pk=pool_id)
-        calculated_amount = (gross * pct / Decimal('100')).quantize(Decimal('0.01'))
-        if pool.remaining_amount < calculated_amount:
-            return Response(
-                {'error': f'Insufficient pool balance. Available: ₹{pool.remaining_amount}'},
-                status=status.HTTP_400_BAD_REQUEST
-            )
-
-        alloc = CommissionAllocation.objects.create(
-            pool=pool,
-            participant=participant,
-            participant_type=participant_type,
-            source=source,
-            reference_id=request.data.get('reference_id', ''),
-            gross_transaction_amount=gross,
-            commission_percent=pct,
-            commission_amount=calculated_amount,  # will be recalculated in save()
-            config_snapshot=config_snapshot,
-            notes=request.data.get('notes', ''),
-            allocated_by=request.user,
+    # Pre-check balance outside atomic to avoid returning from inside atomic block
+    calculated_amount = (gross * pct / Decimal('100')).quantize(Decimal('0.01'))
+    pool_check = CommissionPool.objects.select_related('funding_record').get(pk=pool_id)
+    if pool_check.remaining_amount < calculated_amount:
+        return Response(
+            {'error': f'Insufficient pool balance. Available: ₹{pool_check.remaining_amount}'},
+            status=status.HTTP_400_BAD_REQUEST
         )
-        # pool.allocated_amount is updated atomically in CommissionAllocation.save()
+
+    try:
+        with transaction.atomic():
+            # Row-level lock on pool to prevent concurrent over-allocation
+            pool = CommissionPool.objects.select_for_update().get(pk=pool_id)
+            # Re-check under lock in case of concurrent requests
+            if pool.remaining_amount < calculated_amount:
+                raise ValueError(f'Insufficient pool balance. Available: ₹{pool.remaining_amount}')
+
+            alloc = CommissionAllocation.objects.create(
+                pool=pool,
+                participant=participant,
+                participant_type=participant_type,
+                source=source,
+                reference_id=request.data.get('reference_id', ''),
+                gross_transaction_amount=gross,
+                commission_percent=pct,
+                commission_amount=calculated_amount,  # will be recalculated in save()
+                config_snapshot=config_snapshot,
+                notes=request.data.get('notes', ''),
+                allocated_by=request.user,
+            )
+            # pool.allocated_amount is updated atomically in CommissionAllocation.save()
+    except ValueError as e:
+        return Response({'error': str(e)}, status=status.HTTP_400_BAD_REQUEST)
 
     return Response({
         'id': alloc.id,
@@ -1212,35 +1221,44 @@ def reverse_allocation(request, allocation_id):
     if not reason:
         return Response({'error': 'reason is required for reversal'}, status=status.HTTP_400_BAD_REQUEST)
 
-    with transaction.atomic():
-        try:
+    # Pre-checks outside atomic to avoid returning from inside atomic block
+    try:
+        alloc = CommissionAllocation.objects.select_related('pool').get(pk=allocation_id)
+    except CommissionAllocation.DoesNotExist:
+        return Response({'error': 'Allocation not found'}, status=status.HTTP_404_NOT_FOUND)
+
+    if alloc.status == 'reversed':
+        return Response({'error': 'Allocation already reversed'}, status=status.HTTP_400_BAD_REQUEST)
+
+    if CommissionReversal.objects.filter(allocation=alloc).exists():
+        return Response({'error': 'Reversal already exists for this allocation'}, status=status.HTTP_400_BAD_REQUEST)
+
+    try:
+        with transaction.atomic():
             alloc = CommissionAllocation.objects.select_for_update().select_related('pool').get(pk=allocation_id)
-        except CommissionAllocation.DoesNotExist:
-            return Response({'error': 'Allocation not found'}, status=status.HTTP_404_NOT_FOUND)
+            # Re-check under lock for concurrent requests
+            if alloc.status == 'reversed' or CommissionReversal.objects.filter(allocation=alloc).exists():
+                raise ValueError('Allocation already reversed')
 
-        if alloc.status == 'reversed':
-            return Response({'error': 'Allocation already reversed'}, status=status.HTTP_400_BAD_REQUEST)
+            already_paid = Decimal('0')
+            paid_payout = alloc.payouts.filter(status='paid').first()
+            if paid_payout:
+                already_paid = paid_payout.amount
 
-        if CommissionReversal.objects.filter(allocation=alloc).exists():
-            return Response({'error': 'Reversal already exists for this allocation'}, status=status.HTTP_400_BAD_REQUEST)
-
-        already_paid = Decimal('0')
-        paid_payout = alloc.payouts.filter(status='paid').first()
-        if paid_payout:
-            already_paid = paid_payout.amount
-
-        reversal = CommissionReversal.objects.create(
-            allocation=alloc,
-            reason=reason,
-            reversed_amount=alloc.commission_amount,
-            already_paid_amount=already_paid,
-            reversed_by=request.user,
-        )
-        CommissionPool.objects.filter(pk=alloc.pool_id).update(
-            allocated_amount=models.F('allocated_amount') - alloc.commission_amount
-        )
-        alloc.status = 'reversed'
-        alloc.save(update_fields=['status', 'updated_at'])
+            reversal = CommissionReversal.objects.create(
+                allocation=alloc,
+                reason=reason,
+                reversed_amount=alloc.commission_amount,
+                already_paid_amount=already_paid,
+                reversed_by=request.user,
+            )
+            CommissionPool.objects.filter(pk=alloc.pool_id).update(
+                allocated_amount=models.F('allocated_amount') - alloc.commission_amount
+            )
+            alloc.status = 'reversed'
+            alloc.save(update_fields=['status', 'updated_at'])
+    except ValueError as e:
+        return Response({'error': str(e)}, status=status.HTTP_400_BAD_REQUEST)
 
     return Response({
         'reversal_id': reversal.id,

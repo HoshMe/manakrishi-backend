@@ -57,7 +57,7 @@ jobs:
         run: |
           python manage.py check
           python manage.py makemigrations --check --dry-run
-          python manage.py test --verbosity=1 --parallel
+          python manage.py test --verbosity=2
 
   # ─── Mobile E2E (self-hosted, physical device required) ────────────────────
   mobile-e2e:
