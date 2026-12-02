@@ -205,6 +205,12 @@ WHATSAPP_ACCESS_TOKEN = os.environ.get('WHATSAPP_ACCESS_TOKEN', '')
 # API Keys for client apps
 API_KEYS = os.environ.get('API_KEYS', 'mk-dev-key-2024').split(',')
 
+# ─── Test overrides ───────────────────────────────────────────────────────────
+import sys
+if 'test' in sys.argv:
+    REST_FRAMEWORK = {**REST_FRAMEWORK, 'DEFAULT_THROTTLE_CLASSES': []}
+    DATABASES['default']['CONN_MAX_AGE'] = 0
+
 if not DEBUG:
     SECURE_BROWSER_XSS_FILTER = True
     SECURE_CONTENT_TYPE_NOSNIFF = True
