@@ -1258,7 +1258,7 @@ def buyer_order_cancel(request, order_id):
 @api_view(['GET'])
 @permission_classes([IsAuthenticated])
 def admin_buyer_list(request):
-    if request.user.role not in ('admin', 'manager'):
+    if request.user.role not in ('admin', 'manager') and not request.user.is_superuser:
         return Response({'error': 'Not authorized'}, status=403)
     status_f = request.GET.get('status', '')
     qs = BuyerProfile.objects.select_related('user').all()
@@ -1283,7 +1283,7 @@ def admin_buyer_list(request):
 @api_view(['POST'])
 @permission_classes([IsAuthenticated])
 def admin_buyer_review(request):
-    if request.user.role not in ('admin', 'manager'):
+    if request.user.role not in ('admin', 'manager') and not request.user.is_superuser:
         return Response({'error': 'Not authorized'}, status=403)
     buyer_id = request.data.get('buyer_id')
     action = request.data.get('action')

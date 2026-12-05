@@ -621,7 +621,7 @@ def buyer_order_fulfillment(request, order_id):
 @api_view(['GET'])
 @permission_classes([IsAuthenticated])
 def admin_orders(request):
-    if request.user.role not in ('admin', 'manager'):
+    if request.user.role not in ('admin', 'manager') and not request.user.is_superuser:
         return Response({'error': 'Not authorized'}, status=403)
 
     qs = BulkPurchaseOrder.objects.select_related('crop_variety', 'buyer', 'fpo')

@@ -293,7 +293,7 @@ def nearby_farmers(request):
 @permission_classes([IsAuthenticated])
 def list_all_users(request):
     """List all users - manager only. Supports ?role= filter"""
-    if request.user.role not in ('manager', 'admin'):
+    if request.user.role not in ('manager', 'admin') and not request.user.is_superuser:
         return Response({'error': 'Not authorized'}, status=status.HTTP_403_FORBIDDEN)
     
     role = request.GET.get('role', '')
@@ -356,7 +356,7 @@ def documents(request):
 @permission_classes([IsAuthenticated])
 def kyc_pending(request):
     """List users with pending KYC - admin only"""
-    if request.user.role not in ('manager', 'admin'):
+    if request.user.role not in ('manager', 'admin') and not request.user.is_superuser:
         return Response({'error': 'Not authorized'}, status=status.HTTP_403_FORBIDDEN)
     from .models import KYCDocument
     from django.db.models import Prefetch
@@ -393,7 +393,7 @@ def kyc_pending(request):
 @permission_classes([IsAuthenticated])
 def kyc_review(request):
     """Approve or reject all KYC documents for a user - admin only"""
-    if request.user.role not in ('manager', 'admin'):
+    if request.user.role not in ('manager', 'admin') and not request.user.is_superuser:
         return Response({'error': 'Not authorized'}, status=status.HTTP_403_FORBIDDEN)
     from .models import KYCDocument
     user_id = request.data.get('user_id')
@@ -466,7 +466,7 @@ def training_applications(request):
 @permission_classes([IsAuthenticated])
 def training_admin(request):
     """Admin/manager: list all applications or review one"""
-    if request.user.role not in ('manager', 'admin'):
+    if request.user.role not in ('manager', 'admin') and not request.user.is_superuser:
         return Response({'error': 'Not authorized'}, status=status.HTTP_403_FORBIDDEN)
     from .models import TrainingApplication
 
