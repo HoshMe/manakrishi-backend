@@ -30,14 +30,17 @@ class APIKeyMiddleware:
 
             if not api_key:
                 return JsonResponse(
-                    {'error': 'API key required. Include X-API-Key header.'},
+                    {'error': 'Invalid or missing API key'},
                     status=401
                 )
 
             valid_keys = getattr(settings, 'API_KEYS', [])
-            if api_key not in valid_keys:
+            # Strip whitespace from keys in case of parsing issues
+            valid_keys = [k.strip() for k in valid_keys] if valid_keys else []
+            api_key_stripped = api_key.strip() if api_key else ''
+            if api_key_stripped not in valid_keys:
                 return JsonResponse(
-                    {'error': 'Invalid API key.'},
+                    {'error': 'Invalid or missing API key'},
                     status=403
                 )
 
